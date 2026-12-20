@@ -21,6 +21,9 @@ return [
         'enabled' => env('STATE_MACHINE_HISTORY', false),
         'table' => 'state_transitions',
         'model' => StateTransition::class,
+        // Use the subject connection so state and history share a transaction.
+        // 'model' preserves a custom/external history connection, without atomicity.
+        'connection' => 'subject',
     ],
 
 ];

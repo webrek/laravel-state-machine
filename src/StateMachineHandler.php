@@ -4,10 +4,14 @@ namespace Webrek\StateMachine;
 
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
+use InvalidArgumentException;
+use LogicException;
+use RuntimeException;
 use Throwable;
 use Webrek\StateMachine\Events\StateTransitioned;
 use Webrek\StateMachine\Events\StateTransitioning;
 use Webrek\StateMachine\Exceptions\GuardFailedException;
+use Webrek\StateMachine\Exceptions\StaleStateException;
 use Webrek\StateMachine\Exceptions\TransitionNotAllowedException;
 use Webrek\StateMachine\Exceptions\UnknownTransitionException;
 use Webrek\StateMachine\Models\StateTransition;
@@ -100,32 +104,61 @@ class StateMachineHandler
         $definition = $this->transitions[$transition]
             ?? throw UnknownTransitionException::for($transition, $this->definition::class);
 
-        $from = $this->state();
-
-        if (! $definition->allowsFrom($from)) {
-            throw TransitionNotAllowedException::from($transition, $from);
+        if (! $this->model->exists) {
+            throw new LogicException('Save the model before applying a transition.');
         }
 
-        if (! $definition->guardPasses($this->model, $context)) {
-            throw GuardFailedException::for($transition);
+        if ($this->model->isDirty($this->attribute)) {
+            throw new LogicException('Do not change the state attribute directly before applying a transition.');
         }
 
+        $snapshot = clone $this->model;
         $to = $definition->target();
 
-        event(new StateTransitioning($this->model, $this->attribute, $from, $to, $transition, $context));
-
         try {
-            $this->model->getConnection()->transaction(function () use ($definition, $from, $to, $transition, $context): void {
+            $from = $this->model->getConnection()->transaction(function () use ($definition, $snapshot, $to, $transition, $context): string {
+                $persisted = $this->model->newQuery()->whereKey($this->model->getKey())->lockForUpdate()->firstOrFail();
+                $from = (string) $persisted->getAttribute($this->attribute);
+                $expected = (string) $snapshot->getOriginal($this->attribute);
+
+                if ($from !== $expected) {
+                    throw StaleStateException::changed($expected, $from);
+                }
+
+                // Refresh untouched attributes, but retain the caller's pending
+                // non-state edits so guards and the save see the intended values.
+                $this->model->setRawAttributes($persisted->getAttributes(), true);
+                $this->model->setRawAttributes(array_replace($persisted->getAttributes(), $snapshot->getDirty()));
+                $this->model->unsetRelations();
+
+                if (! $definition->allowsFrom($from)) {
+                    throw TransitionNotAllowedException::from($transition, $from);
+                }
+
+                if (! $definition->guardPasses($this->model, $context)) {
+                    throw GuardFailedException::for($transition);
+                }
+
+                event(new StateTransitioning($this->model, $this->attribute, $from, $to, $transition, $context));
+
                 $this->model->setAttribute($this->attribute, $to);
-                $this->model->save();
+
+                if (! $this->model->save()) {
+                    throw new RuntimeException('The model cancelled the state transition save.');
+                }
 
                 $definition->runEffect($this->model, $context);
 
                 $this->record($from, $to, $transition, $context);
+
+                return $from;
             });
         } catch (Throwable $e) {
-            // Roll the in-memory state back to match the rolled-back database.
-            $this->model->setAttribute($this->attribute, $from);
+            // Preserve the caller's original dirty state, without keeping writes
+            // or original-attribute snapshots from the rolled-back effect.
+            $this->model->setRawAttributes($snapshot->getRawOriginal(), true);
+            $this->model->setRawAttributes($snapshot->getAttributes());
+            $this->model->setRelations($snapshot->getRelations());
 
             throw $e;
         }
@@ -142,10 +175,7 @@ class StateMachineHandler
      */
     public function history(): Collection
     {
-        /** @var class-string<StateTransition> $model */
-        $model = config('state-machine.history.model', StateTransition::class);
-
-        return $model::query()
+        return $this->historyModel()->newQuery()
             ->where('subject_type', $this->model->getMorphClass())
             ->where('subject_id', $this->model->getKey())
             ->where('field', $this->attribute)
@@ -162,10 +192,7 @@ class StateMachineHandler
             return;
         }
 
-        /** @var class-string<StateTransition> $model */
-        $model = config('state-machine.history.model', StateTransition::class);
-
-        $model::query()->create([
+        $this->historyModel()->newQuery()->create([
             'subject_type' => $this->model->getMorphClass(),
             'subject_id' => $this->model->getKey(),
             'field' => $this->attribute,
@@ -174,5 +201,21 @@ class StateMachineHandler
             'transition' => $transition,
             'context' => $context === [] ? null : $context,
         ]);
+    }
+
+    private function historyModel(): StateTransition
+    {
+        /** @var class-string<StateTransition> $class */
+        $class = config('state-machine.history.model', StateTransition::class);
+        $model = new $class;
+        $strategy = config('state-machine.history.connection', 'subject');
+
+        if ($strategy === 'subject') {
+            $model->setConnection($this->model->getConnection()->getName());
+        } elseif ($strategy !== 'model') {
+            throw new InvalidArgumentException('History connection must be subject or model.');
+        }
+
+        return $model;
     }
 }

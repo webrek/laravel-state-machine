@@ -194,6 +194,30 @@ Event::listen(StateTransitioned::class, function ($event) {
 
 ## Transition history
 
+### Concurrency and connection upgrade notes
+
+`apply()` requires a saved model with an unchanged state attribute. It locks and
+reloads the database row inside the transaction, then validates the current
+state and guards. A snapshot whose state changed since it was loaded throws
+`StaleStateException` before effects run; reload it and decide whether the new
+state permits the intended operation. Pending non-state edits are retained,
+while untouched attributes and relationships are refreshed before guards run.
+An effect failure restores the caller's original attributes and pending edits.
+
+History now defaults to `history.connection = 'subject'`: both reads and writes
+use the subject model's database connection. **Before deploying this update**,
+create the history table on every subject connection and migrate any historical
+rows currently kept on another connection. For an intentional central history
+store, explicitly set `history.connection = 'model'` to retain the configured
+history model's connection; state and history then have no shared transaction
+when their connections differ. This option preserves the previous behavior
+without promising atomicity across databases.
+
+Effects that write to the same database share the transaction. External effects
+(HTTP calls, emails, other databases) need idempotency or an outbox. Dispatch
+external work after the enclosing application transaction commits; a successful
+inner transition does not prevent an outer transaction from rolling back.
+
 History is optional. Publish and run the migration, then enable it:
 
 ```bash
