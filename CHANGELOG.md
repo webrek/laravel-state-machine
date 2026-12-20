@@ -4,6 +4,19 @@ All notable changes to `webrek/laravel-state-machine` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Lock and reload persisted state before validating transitions or guards; reject
+  stale snapshots before running effects and preserve intentional non-state edits.
+- Abort when a model observer cancels the save, and restore original in-memory
+  attributes after a failed effect.
+- Keep transition history on the subject connection by default, with an explicit
+  `history.connection = 'model'` option for legacy external journals. Review the
+  migration notes before upgrading applications with multiple databases.
+- Cover stale snapshots, guards, dirty attributes, observers and history rollback.
+
 ## [1.2.0] - 2026-06-16
 
 ### Added
